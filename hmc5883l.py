@@ -47,6 +47,7 @@ Resources:
 from __future__ import annotations
 
 import struct
+import supervisor
 
 from adafruit_bus_device.i2c_device import I2CDevice
 from adafruit_register.i2c_bits import ROBits, RWBits
@@ -57,7 +58,7 @@ try:
 except ImportError:
   pass
 
-__version__ = '0.0.1'
+__version__ = '0.0.2'
 __repo__ = 'https://github.com/owings1/hmc5883l_circuitpython'
 
 HMC5883L_DEFAULT_ADDRESS = const(0x1E)
@@ -114,20 +115,23 @@ CONFA_ODR_LOWEST_BIT = const(0x02)
 CONFA_SAMPLES_LOWEST_BIT = const(0x05)
 
 _DATA_FORMAT = const('>3h')
-_CHANNEL_OVERFLOW = const(b'\xf0\x00')
+_CHANNEL_OVERFLOW = const(b'\xf0\x00') # -4096
 
 # Self-Test Group
 FLAG_ST_ACTIVE = const(0x01) # Test is running
 FLAG_ST_FAILED = const(0x02) # Last test failed specs
-FLAG_ST_COUNT_MASK = const(0x70) # Bits 4, 5, 6 (gives us 0-7 attempts)
-_ST_MAX_ATTEMPTS = const(2) # Bail out after 7 tries
-_ST_SPEC_RANGE = range(243, 576)
+FLAG_ST_RAN = const(0x04) # A test has been run
+FLAG_ST_COUNT_MASK = const(0b110000) # Bits 4, 5 (gives us 0-3 attempts)
+_ST_COUNT_LOWEST_BIT = const(4)
+_ST_MAX_ATTEMPTS = const(3) # Bail out after 3 tries
+_ST_SPEC_FLOOR = const(243)
+_ST_SPEC_CEIL = const(575)
+_ST_DELAYMS = const(30)
 # User Group
-FLAG_CALIBRATED = const(0x80)
+FLAG_CALIBRATED = const(0x40)
 _FLAGS_IDX = const(0x07)
-_SAVED_A_IDX = const(0x08)
-# _SAVED_B_IDX = const(0x09)
-# _SAVED_MODE_IDX = const(0x0A)
+_SAVED_IDX = const(0x08)
+_CALIB_IDX = const(0x0B)
 
 class HMC5883L:
   samples = RWBits(2, _CONFA_REGISTER, CONFA_SAMPLES_LOWEST_BIT)
@@ -140,14 +144,12 @@ class HMC5883L:
 
   def __init__(self, i2c: I2C, address: int = HMC5883L_DEFAULT_ADDRESS, verify: bool = True) -> None:
     self.i2c_device = I2CDevice(i2c, address)
-    # Buffer: [Reg] + [6 Data] + [Flags] + [Saved_A] + [Saved_B] + [Saved_Mode] = 11 bytes
-    self.buf = bytearray(11)
-    self.last_read_time = 0.0
-    self.offset = (0.0, 0.0, 0.0)
-    self.scale = (1.0, 1.0, 1.0)
+    # Buffer: [Reg] + [6 Data] + [Flags] + [3 Saved] + [12 Calibration] = 23 bytes
+    self.buf = bytearray(23)
     mv = memoryview(self.buf)
     self._raw_slices = (mv[1:3], mv[3:5], mv[5:7])
     self.buf[0] = _DATA_REGISTER
+    self.calibration = None
     if verify:
       self.verify()
     self.setup()
@@ -169,15 +171,16 @@ class HMC5883L:
     The measurement values (X, Y, Z) in Gauss units with calibration
     offsets applied.
     """
-    s = 1 / GAIN_VALUES[self.range]
-    raw = self.magnetic_raw
+    s = 1 / self.gain
+    raw = self._magnetic_raw
+    offset, scale = self.calibration
     return (
-      (raw[0] * s - self.offset[0]) * self.scale[0],
-      (raw[1] * s - self.offset[1]) * self.scale[1],
-      (raw[2] * s - self.offset[2]) * self.scale[2])
+      (raw[0] * s - offset[0]) * scale[0],
+      (raw[1] * s - offset[1]) * scale[1],
+      (raw[2] * s - offset[2]) * scale[2])
 
   @property
-  def magnetic_raw(self) -> tuple[int, int, int]:
+  def _magnetic_raw(self) -> tuple[int, int, int]:
     """
     Performs a hardware read and returns the raw magnetic counts 
     mapped to standard (X, Y, Z) coordinates. 
@@ -214,36 +217,51 @@ class HMC5883L:
 
   @property
   def selftest_active(self) -> bool:
+    if self.flags & FLAG_ST_ACTIVE:
+      # Call _read() to allow the state to advance.
+      self._read()
     return bool(self.flags & FLAG_ST_ACTIVE)
 
   @property
   def selftest_failed(self) -> bool:
     """
-    True if the background diagnostic test detected values outside 
-    of factory specifications. Automatically clears once the test 
-    finishes and results are verified.
+    True if the diagnostic test detected values outside of factory specs.
     """
     return bool(self.flags & FLAG_ST_FAILED)
 
   @property
+  def selftest_passed(self) -> bool:
+    """
+    True if a self-test has run and did not fail.
+    """
+    return bool(self.flags & FLAG_ST_RAN and not self.flags & FLAG_ST_FAILED)
+
+  @property
   def calibrated(self) -> bool:
     """
-    True if the calibrate() method has been called with valid data.
+    True if the calibration data has been set.
     """
     return bool(self.flags & FLAG_CALIBRATED)
 
   @property
   def calibration(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """
-    The current calibration state as ((off_x, off_y, off_z), (scale_x, scale_y, scale_z)).
+    The current calibration data as ((off_x, off_y, off_z), (scale_x, scale_y, scale_z)).
     Use this to save/restore calibration without re-running min/max routines.
     """
-    return (self.offset, self.scale)
+    return (
+      struct.unpack_from('>3e', self.buf, _CALIB_IDX),
+      struct.unpack_from('>3e', self.buf, _CALIB_IDX+6))
 
   @calibration.setter
-  def calibration(self, data: tuple[tuple[float, float, float], tuple[float, float, float]]) -> None:
-    self.offset, self.scale = data
-    self.buf[_FLAGS_IDX] |= FLAG_CALIBRATED
+  def calibration(self, data: tuple[tuple[float, float, float], tuple[float, float, float]]|None) -> None:
+    if data is None:
+      struct.pack_into('>6e', self.buf, _CALIB_IDX, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+      self.buf[_FLAGS_IDX] &= ~FLAG_CALIBRATED
+    else:
+      offset, scale = data
+      struct.pack_into('>6e', self.buf, _CALIB_IDX, *offset, *scale)
+      self.buf[_FLAGS_IDX] |= FLAG_CALIBRATED
 
   def calibrate(self, xmin: float, xmax: float, ymin: float, ymax: float, zmin: float, zmax: float) -> None:
     """
@@ -259,46 +277,53 @@ class HMC5883L:
     # 2. Soft-Iron Scale: Makes the sphere perfectly round
     # Calculate the range (width) of each axis
     dx, dy, dz = (xmax - xmin), (ymax - ymin), (zmax - zmin)
-    if dx == 0 or dy == 0 or dz == 0:
-      return
+    if dx <= 0 or dy <= 0 or dz <= 0:
+      raise ValueError('Non-positive axis width')
     avg_d = (dx + dy + dz) / 3
     scale = (avg_d / dx, avg_d / dy, avg_d / dz)
     self.calibration = offset, scale
 
   def selftest_start(self) -> None:
     """
-    Enters self-test mode. Forces range to 4.7G (GN=5) and 
-    sets the skip flag to ensure the first 'stale' read is ignored.
+    Enters self-test mode. This is non-blocking, and will take approximately 30ms
+    to complete.
 
-    This is non-blocking, ...
+    Blocking example::
+
+      sensor.selftest_start()
+      time.sleep(0.03)
+      while sensor.selftest_active:
+        time.sleep(0.001)
+      if sensor.selftest_passed:
+        print('self-test passed')
+      else:
+        print('self-test failed')
     """
     if self.flags & FLAG_ST_ACTIVE:
       # We are already running the self-test. Prevent overwriting our
-      # saved config. Call _read() to allow the state to advance.
-      self._read()
-      return
-    # 1. Capture current hardware state into our local buffer
+      # saved config.
+      raise RuntimeError('Self-test already running')
+    # Save config
     with self.i2c_device as device:
-      # Read Config A (0x00) through Mode Config (0x02)
       device.write_then_readinto(
-        b'\x00',
+        _CONFA_REGISTER.to_bytes(),
         self.buf,
-        in_start=_SAVED_A_IDX,
-        in_end=_SAVED_A_IDX+3)
-    # 2. Apply Test Settings: 75Hz ODR, GN=5 Range, Positive Bias
+        in_start=_SAVED_IDX,
+        in_end=_SAVED_IDX+3)
+    # Apply Test Settings: 75Hz ODR, GN=5 Range, Positive Bias
     self.odr = ODR_75HZ
     self.range = RANGE_4_7G
     self.bias = BIAS_POS
     self.mode = MODE_CONTINUOUS
-    # 3. Set Active and Reset Counter
+    # Set state
     self.buf[_FLAGS_IDX] |= FLAG_ST_ACTIVE
-    self.buf[_FLAGS_IDX] &= ~(FLAG_ST_FAILED | FLAG_ST_COUNT_MASK)
+    self.buf[_FLAGS_IDX] &= ~FLAG_ST_COUNT_MASK
+    self._st_started_at = supervisor.ticks_ms()
 
   def _read(self) -> None:
     """
-    Refreshes the internal buffer via I2C. If a self-test is active, 
-    it exits early if data is not yet latched (Ready bit is low) to 
-    prevent evaluating stale pre-bias measurements.
+    Refreshes the internal buffer via I2C. Checks data_ready before reading.
+    If a self-test is active, advances state.
     """
     if not self.data_ready:
       return
@@ -311,36 +336,36 @@ class HMC5883L:
         in_end=7)
     # Self-Test State
     if self.flags & FLAG_ST_ACTIVE:
-      # 1. Increment the total attempts counter
-      attempts = (self.flags & FLAG_ST_COUNT_MASK) >> 4
-      attempts += 1
-      # 2. Check for Timeout/Saturation Lock
-      if attempts >= _ST_MAX_ATTEMPTS:
-        self.buf[_FLAGS_IDX] |= FLAG_ST_FAILED
-        self._restore_config() # Restore user ODR/Range
-        self.buf[_FLAGS_IDX] &= ~(FLAG_ST_ACTIVE | FLAG_ST_COUNT_MASK)
+      if supervisor.ticks_ms() - self._st_started_at < _ST_DELAYMS:
         return
-      # 3. Update the counter in the flags byte
-      self.buf[_FLAGS_IDX] = (self.flags & ~FLAG_ST_COUNT_MASK) | (attempts << 4)
-      # 4. Filter Check: Ignore saturation during the first few attempts
       if self.overflow:
-        return
-      # 5. Validation Phase: Only reached if not saturated and under attempt limit
-      raw = struct.unpack_from(_DATA_FORMAT, self.buf, 1)
-      if all(v in _ST_SPEC_RANGE for v in raw):
-        self.buf[_FLAGS_IDX] &= ~FLAG_ST_FAILED
-      else:
+        # Increment attempts counter
+        attempts = (self.flags & FLAG_ST_COUNT_MASK) >> _ST_COUNT_LOWEST_BIT
+        attempts += 1
+        if attempts <= _ST_MAX_ATTEMPTS:
+          # Update the counter
+          self.buf[_FLAGS_IDX] = (
+            (self.flags & ~FLAG_ST_COUNT_MASK) |
+            (attempts << _ST_COUNT_LOWEST_BIT))
+          return
+        # Timeout/Saturation Lock
         self.buf[_FLAGS_IDX] |= FLAG_ST_FAILED
-      # 6. Cleanup
-      self._restore_config()
-      self.buf[_FLAGS_IDX] &= ~FLAG_ST_ACTIVE
-
-  def _restore_config(self):
+      else:
+        # Validate readings
+        raw = struct.unpack_from(_DATA_FORMAT, self.buf, 1)
+        if all(_ST_SPEC_FLOOR <= v <= _ST_SPEC_CEIL for v in raw):
+          self.buf[_FLAGS_IDX] &= ~FLAG_ST_FAILED
+        else:
+          self.buf[_FLAGS_IDX] |= FLAG_ST_FAILED
       # Restore the saved config registers
       with self.i2c_device as device:
         device.write(struct.pack(
           '4B',
           _CONFA_REGISTER,
-          self.buf[_SAVED_A_IDX],
-          self.buf[_SAVED_A_IDX+1],
-          self.buf[_SAVED_A_IDX+2]))
+          self.buf[_SAVED_IDX],
+          self.buf[_SAVED_IDX+1],
+          self.buf[_SAVED_IDX+2]))
+      # Update state
+      self.buf[_FLAGS_IDX] |= FLAG_ST_RAN
+      self.buf[_FLAGS_IDX] &= ~FLAG_ST_ACTIVE
+      del self._st_started_at
