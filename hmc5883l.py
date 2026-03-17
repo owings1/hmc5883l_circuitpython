@@ -51,6 +51,7 @@ import supervisor
 
 from adafruit_bus_device.i2c_device import I2CDevice
 from adafruit_register.i2c_bits import ROBits, RWBits
+from adafruit_register.i2c_struct import ROUnaryStruct
 from micropython import const
 
 try:
@@ -58,7 +59,7 @@ try:
 except ImportError:
   pass
 
-__version__ = '0.0.3'
+__version__ = '0.0.4'
 __repo__ = 'https://github.com/owings1/hmc5883l_circuitpython'
 
 HMC5883L_DEFAULT_ADDRESS = const(0x1E)
@@ -137,15 +138,16 @@ _CALIB_IDX = const(0x0B)
 class HMC5883L:
   samples = RWBits(2, _CONFA_REGISTER, CONFA_SAMPLES_LOWEST_BIT)
   odr = RWBits(3, _CONFA_REGISTER, CONFA_ODR_LOWEST_BIT)
-  range = RWBits(3, _CONFB_REGISTER, CONFB_RANGE_LOWEST_BIT)
   bias = RWBits(2, _CONFA_REGISTER, CONFA_BIAS_LOWEST_BIT)
+  range = RWBits(3, _CONFB_REGISTER, CONFB_RANGE_LOWEST_BIT)
   mode = RWBits(2, _MODE_REGISTER, MODE_LOWEST_BIT)
   data_ready = ROBits(1, _STATUS_REGISTER, STATUS_DRDY_BIT)
   data_lock = ROBits(1, _STATUS_REGISTER, STATUS_DLOCK_BIT)
+  chip_id = ROUnaryStruct(_ID_REGISTER, '>3s')
 
   def __init__(self, i2c: I2C, address: int = HMC5883L_DEFAULT_ADDRESS, verify: bool = True) -> None:
     self.i2c_device = I2CDevice(i2c, address)
-    # Buffer: [Reg] + [6 Data] + [Flags] + [3 Saved] + [12 Calibration] = 23 bytes
+    # Buffer: [1 Reg] + [6 Data] + [1 Flags] + [3 Saved] + [12 Calibration] = 23 bytes
     self.buf = bytearray(23)
     mv = memoryview(self.buf)
     self._raw_slices = (mv[1:3], mv[3:5], mv[5:7])
@@ -192,15 +194,10 @@ class HMC5883L:
     return raw[0], raw[2], raw[1]
 
   @property
-  def chip_id(self) -> bytes:
-    buf = bytearray(1 + len(HMC5883L_CHIP_ID))
-    buf[0] = _ID_REGISTER
-    with self.i2c_device as device:
-      device.write_then_readinto(buf, buf, out_end=1, in_start=1)
-    return buf[1:]
-
-  @property
   def gain(self) -> int:
+    """
+    LSB/Gauss value for range index (0-7).
+    """
     return GAIN_VALUES[self.range]
 
   @property
@@ -380,3 +377,11 @@ class HMC5883L:
       self.buf[_FLAGS_IDX] |= FLAG_ST_RAN
       self.buf[_FLAGS_IDX] &= ~FLAG_ST_ACTIVE
       del self._st_started_at
+
+  # Memory optimizations
+  del odr.buffer
+  odr.buffer = samples.buffer
+  del bias.buffer
+  bias.buffer = samples.buffer
+  del data_lock.buffer
+  data_lock.buffer = data_ready.buffer
