@@ -58,7 +58,7 @@ try:
 except ImportError:
   pass
 
-__version__ = '0.0.2'
+__version__ = '0.0.3'
 __repo__ = 'https://github.com/owings1/hmc5883l_circuitpython'
 
 HMC5883L_DEFAULT_ADDRESS = const(0x1E)
@@ -121,13 +121,14 @@ _CHANNEL_OVERFLOW = const(b'\xf0\x00') # -4096
 FLAG_ST_ACTIVE = const(0x01) # Test is running
 FLAG_ST_FAILED = const(0x02) # Last test failed specs
 FLAG_ST_RAN = const(0x04) # A test has been run
-FLAG_ST_COUNT_MASK = const(0b110000) # Bits 4, 5 (gives us 0-3 attempts)
-_ST_COUNT_LOWEST_BIT = const(4)
+FLAG_ST_COUNT_MASK = const(0b11000) # Bits 3-4
+_ST_COUNT_LOWEST_BIT = const(0x03)
 _ST_MAX_ATTEMPTS = const(3) # Bail out after 3 tries
 _ST_SPEC_FLOOR = const(243)
 _ST_SPEC_CEIL = const(575)
 _ST_DELAYMS = const(30)
 # User Group
+FLAG_OVERFLOW = const(0x20)
 FLAG_CALIBRATED = const(0x40)
 _FLAGS_IDX = const(0x07)
 _SAVED_IDX = const(0x08)
@@ -209,7 +210,7 @@ class HMC5883L:
     setting. If True, the measurement is 'clipped' at -4096 and should 
     be ignored. Consider increasing the sensor range if this persists.
     """
-    return _CHANNEL_OVERFLOW in self._raw_slices
+    return bool(self.flags & FLAG_OVERFLOW)
 
   @property
   def flags(self) -> int:
@@ -249,9 +250,7 @@ class HMC5883L:
     The current calibration data as ((off_x, off_y, off_z), (scale_x, scale_y, scale_z)).
     Use this to save/restore calibration without re-running min/max routines.
     """
-    return (
-      struct.unpack_from('>3e', self.buf, _CALIB_IDX),
-      struct.unpack_from('>3e', self.buf, _CALIB_IDX+6))
+    return (self.offset, self.scale)
 
   @calibration.setter
   def calibration(self, data: tuple[tuple[float, float, float], tuple[float, float, float]]|None) -> None:
@@ -262,6 +261,14 @@ class HMC5883L:
       offset, scale = data
       struct.pack_into('>6e', self.buf, _CALIB_IDX, *offset, *scale)
       self.buf[_FLAGS_IDX] |= FLAG_CALIBRATED
+
+  @property
+  def offset(self) -> tuple[float, float, float]:
+    return struct.unpack_from('>3e', self.buf, _CALIB_IDX)
+
+  @property
+  def scale(self) -> tuple[float, float, float]:
+    return struct.unpack_from('>3e', self.buf, _CALIB_IDX+6)
 
   def calibrate(self, xmin: float, xmax: float, ymin: float, ymax: float, zmin: float, zmax: float) -> None:
     """
@@ -334,11 +341,15 @@ class HMC5883L:
         out_end=1,
         in_start=1,
         in_end=7)
+    if _CHANNEL_OVERFLOW in self._raw_slices:
+      self.buf[_FLAGS_IDX] |= FLAG_OVERFLOW
+    else:
+      self.buf[_FLAGS_IDX] &= ~FLAG_OVERFLOW
     # Self-Test State
     if self.flags & FLAG_ST_ACTIVE:
       if supervisor.ticks_ms() - self._st_started_at < _ST_DELAYMS:
         return
-      if self.overflow:
+      if self.flags & FLAG_OVERFLOW:
         # Increment attempts counter
         attempts = (self.flags & FLAG_ST_COUNT_MASK) >> _ST_COUNT_LOWEST_BIT
         attempts += 1
